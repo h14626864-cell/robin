@@ -1,8 +1,8 @@
 """Entry point for Robin on Streamlit Community Cloud.
 
-packages.txt installs the `tor` package. This script starts Tor once per
-container, copies the Gemini key out of the app's secrets into the environment
-Robin reads, checks the access key, then hands over to Robin's own UI (ui.py).
+packages.txt installs the `tor` package. This script keeps Tor alive, copies the
+Gemini key out of the app's secrets into the environment Robin reads, checks the
+access key, then hands over to Robin's own UI (ui.py).
 
 Robin is unchanged: nothing here edits its pipeline, prompts or scraping.
 """
@@ -11,6 +11,7 @@ import os
 import socket
 import subprocess
 import time
+import traceback
 
 import streamlit as st
 
@@ -41,36 +42,40 @@ def _secret(name):
     return str(value) if value else ""
 
 
-@st.cache_resource(show_spinner=False)
-def ensure_tor():
-    """Start Tor once per container and wait for its SOCKS port."""
-    if _port_open(TOR_PORT):
-        return "already listening"
+def _spawn_tor():
     log = "/tmp/tor-notices.log"
     try:
         open(log, "w").close()
-        subprocess.Popen(
-            ["tor", "--Log", "notice file " + log],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.STDOUT,
-        )
+    except OSError:
+        log = ""
+    cmd = ["tor"] + (["--Log", "notice file " + log] if log else [])
+    try:
+        subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.STDOUT)
     except FileNotFoundError:
-        return "tor binary missing"
+        return "tor binary missing", log
     for _ in range(120):
         if _port_open(TOR_PORT):
-            break
+            return "started", log
         time.sleep(1)
-    else:
-        return "tor did not open port 9050"
-    for _ in range(60):
-        try:
-            with open(log, encoding="utf-8", errors="replace") as fh:
-                if "Bootstrapped 100%" in fh.read():
-                    return "bootstrapped"
-        except OSError:
-            pass
-        time.sleep(1)
-    return "socks port open, bootstrap unconfirmed"
+    return "did not open port 9050", log
+
+
+@st.cache_resource(show_spinner=False)
+def _boot_tor():
+    """First start of Tor for this container."""
+    if _port_open(TOR_PORT):
+        return "already listening"
+    status, _log = _spawn_tor()
+    return status
+
+
+def ensure_tor():
+    """Checked on every run, so a Tor that dies later is brought back."""
+    _boot_tor()
+    if _port_open(TOR_PORT):
+        return "up"
+    status, _log = _spawn_tor()
+    return status
 
 
 for _name in KEY_NAMES:
@@ -83,11 +88,15 @@ ACCESS_TOKEN = _secret("ACCESS_TOKEN")
 if ACCESS_TOKEN:
     allowed = bool(st.session_state.get("access_ok")) or st.query_params.get("k") == ACCESS_TOKEN
     if not allowed:
-        entered = st.text_input("Access key", type="password")
-        if entered and entered == ACCESS_TOKEN:
-            st.session_state["access_ok"] = True
-            st.rerun()
-        st.caption("Robin is private. Open the link you were given, or type the access key.")
+        st.markdown("### Robin is private")
+        with st.form("access_gate", clear_on_submit=False):
+            entered = st.text_input("Access key", type="password")
+            if st.form_submit_button("Open Robin"):
+                if entered.strip() == ACCESS_TOKEN:
+                    st.session_state["access_ok"] = True
+                    st.rerun()
+                else:
+                    st.error("That access key is not right. Check for a trailing space.")
         st.stop()
     st.session_state["access_ok"] = True
 
@@ -95,4 +104,9 @@ ensure_tor()
 
 import runpy  # noqa: E402
 
-runpy.run_path(os.path.join(ROOT, "ui.py"), run_name="__main__")
+try:
+    runpy.run_path(os.path.join(ROOT, "ui.py"), run_name="__main__")
+except Exception:
+    st.error("Robin hit an error during this run:")
+    st.code(traceback.format_exc())
+    raise
