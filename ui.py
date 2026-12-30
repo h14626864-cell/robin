@@ -47,6 +47,11 @@ def _render_pipeline_error(stage: str, err: Exception) -> None:
             "resource has been exhausted", "resource_exhausted", "credits are depleted", "too many requests")):
         hints = ["- The provider's rate limit or quota was reached. Check your billing and quota; "
                  "for temporary rate limits, wait and retry, or pick another model."]
+    elif "refused to summarise this content" in lower_msg:
+        hints = ["- The provider refused this content on policy grounds. It is not a quota, key or "
+                 "model-availability problem, and retrying fails the same way.",
+                 "- Choose a model from a different provider, or narrow the query so the pages "
+                 "Robin scrapes are less likely to be refused."]
     elif status in (401, 403) or any(t in lower_msg for t in ("invalid api key", "invalid_api_key",
             "authentication", "unauthorized", "permission denied", "api_key` is not set", "user not found")):
         hints = ["- Confirm the selected provider's API key is set in your `.env` or shell, "

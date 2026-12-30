@@ -301,6 +301,33 @@ def _generate_final_string(results, truncate=False):
     return "\n".join(s for s in final_str)
 
 
+class SummaryRefused(RuntimeError):
+    """The provider refused the prompt outright, so no summary text exists."""
+
+    def __init__(self, block_reason: str):
+        self.block_reason = block_reason
+        super().__init__(
+            "the provider refused to summarise this content "
+            "(block reason: {})".format(block_reason)
+        )
+
+
+def _prompt_block_reason(message) -> str:
+    """The provider's block reason for a refused prompt, or "" when there is none.
+
+    Gemini reports a prompt it will not answer in `prompt_feedback.block_reason`
+    and returns no candidates at all. langchain-google-genai logs that and hands
+    back an empty message instead of raising, so the reason survives only in the
+    response metadata.
+    """
+    feedback = (getattr(message, "response_metadata", None) or {}).get("prompt_feedback") or {}
+    reason = feedback.get("block_reason")
+    if not reason:
+        return ""
+    text = getattr(reason, "name", None) or str(reason)
+    return text.strip("<> ") or "unknown"
+
+
 def generate_summary(llm, query, content, preset="threat_intel", custom_instructions=""):
     system_prompt = PRESET_PROMPTS.get(preset, PRESET_PROMPTS["threat_intel"])
     invoke_vars = {"query": query, "content": _flatten_scraped(content)}
@@ -313,8 +340,14 @@ def generate_summary(llm, query, content, preset="threat_intel", custom_instruct
     prompt_template = ChatPromptTemplate(
         [("system", system_prompt), ("user", "{content}")]
     )
-    chain = prompt_template | llm | response_text
-    return chain.invoke(invoke_vars)
+    # Keep the raw message: a provider that refuses the prompt returns no text at
+    # all, and the reason is in the metadata rather than the content.
+    chain = prompt_template | llm
+    message = chain.invoke(invoke_vars)
+    block_reason = _prompt_block_reason(message)
+    if block_reason:
+        raise SummaryRefused(block_reason)
+    return response_text(message)
 
 
 # --- Conversational follow-up ---
